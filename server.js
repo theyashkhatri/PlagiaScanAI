@@ -1,5 +1,4 @@
 const express = require('express');
-const cors = require('cors');
 const path = require('path');
 const algo = require('./lib/algorithms');
 const { detectAIWritten } = require('./lib/ai-detector');
@@ -8,16 +7,21 @@ const sources = require('./lib/sources');
 const app = express();
 const PORT = 3000;
 
-app.use(cors());
-app.use(express.json({ limit: '5mb' }));
-app.use(express.static(path.join(__dirname)));
+app.disable('x-powered-by');
+app.use(express.json({ limit: '128kb' }));
+const page = 'PlagiaScanAI - Check Plagiarism.html';
+app.get(['/', '/' + page], (req, res) => res.sendFile(path.join(__dirname, page)));
+app.get('/health', (req, res) => res.json({ status: 'ok' }));
+const validId = id => typeof id === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(id);
+let activeAnalyses = 0;
 
 // ─── Log Streaming (SSE) ───────────────────────────────────
 let logClients = new Map();
 
 app.get('/api/logs', (req, res) => {
   const requestId = req.query.id;
-  if (!requestId) return res.status(400).send('Missing requestId');
+  if (!validId(requestId)) return res.status(400).send('Invalid requestId');
+  if (logClients.has(requestId) || logClients.size >= 32) return res.status(429).send('Too many log streams');
 
   res.setHeader('Content-Type', 'text/event-stream');
   res.setHeader('Cache-Control', 'no-cache');
@@ -25,7 +29,8 @@ app.get('/api/logs', (req, res) => {
   res.flushHeaders();
 
   logClients.set(requestId, res);
-  req.on('close', () => logClients.delete(requestId));
+  const timeout = setTimeout(() => res.end(), 300000);
+  res.on('close', () => { clearTimeout(timeout); logClients.delete(requestId); });
 });
 
 function streamLog(requestId, message, type = 'info') {
@@ -93,12 +98,19 @@ function computeSimilarity(inputSentence, sourceText) {
 // ─── Main Analysis Endpoint ────────────────────────────────
 
 app.post('/api/analyze', async (req, res) => {
+  let acquired = false;
   try {
-    const { text, sensitivity = 'standard', options = {}, requestId } = req.body;
-    if (!text || text.trim().length < 50) {
-      return res.status(400).json({ error: { message: 'Text too short. Need at least 50 characters.' } });
+    const { text, sensitivity = 'standard', options = {}, requestId } = req.body || {};
+    if (typeof text !== 'string' || text.trim().length < 50 || text.length > 20000) {
+      return res.status(400).json({ error: { message: 'Text must contain 50–20000 characters.' } });
     }
 
+    if (!['standard','strict','lenient'].includes(sensitivity) || !options || typeof options !== 'object' || Array.isArray(options) || (requestId !== undefined && !validId(requestId))) {
+      return res.status(400).json({ error: { message: 'Invalid analysis options.' } });
+    }
+    if (activeAnalyses >= 2) return res.status(429).json({ error: { message: 'Analysis capacity reached. Try again later.' } });
+    activeAnalyses++;
+    acquired = true;
     const inputText = text.trim();
     const allSentences = extractSentences(inputText);
     const keySentences = selectKeySentences(allSentences);
@@ -149,14 +161,7 @@ app.post('/api/analyze', async (req, res) => {
           if (contentCache.has(result.title)) content = contentCache.get(result.title);
         }
 
-        // Try scraping web pages for deeper content
-        if (result.source_type === 'web' && result.url) {
-          if (!contentCache.has(result.url)) {
-            const scraped = await sources.scrapeWebPage(result.url);
-            if (scraped && scraped.length > 100) contentCache.set(result.url, scraped);
-          }
-          if (contentCache.has(result.url)) content = contentCache.get(result.url);
-        }
+        // Use search snippets only; arbitrary outbound page fetching is disabled pending SSRF review.
 
         if (!content || content.length < 20) continue;
 
@@ -375,7 +380,9 @@ Sources checked: ${contentCache.size} | Sensitivity: ${sensitivity}`;
 
   } catch (err) {
     console.error('Analysis error:', err);
-    res.status(500).json({ error: { message: 'Analysis failed: ' + err.message } });
+    res.status(500).json({ error: { message: 'Analysis failed.' } });
+  } finally {
+    if (acquired) activeAnalyses--;
   }
 });
 
