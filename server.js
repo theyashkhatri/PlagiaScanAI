@@ -386,10 +386,12 @@ Sources checked: ${contentCache.size} | Sensitivity: ${sensitivity}`;
   }
 });
 
-app.listen(PORT, () => {
+if (require.main === module) app.listen(PORT, () => {
   console.log(`\n  🔍 PlagiScan AI v2 — Full Local Engine`);
   console.log(`  ➜  http://localhost:${PORT}/PlagiaScanAI%20-%20Check%20Plagiarism.html`);
   console.log(`  ✦  No API key needed — Wikipedia + Crossref + Scholar + DDG + OpenLib`);
   console.log(`  🤖 AI-written content detection included`);
   console.log(`  🧠 Algorithms: TF-IDF, Cosine, Jaccard, N-gram, LCS, Winnowing\n`);
 });
+
+module.exports = app;
